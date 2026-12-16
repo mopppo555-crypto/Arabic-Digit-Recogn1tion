@@ -10,32 +10,31 @@ from src.models.resnet import build_resnet18
 from src.preprocessing.segmentation import segment_digits
 
 
-# =====================================================
+# ============================================================
 # 1. MODEL CONFIGURATION
-# =====================================================
+# ============================================================
 
-# The current CNN expects white digits on a black background.
+# Existing training pipeline uses white foreground on black background.
 MODEL_EXPECTS_WHITE_ON_BLACK = True
 
 
-# Convert 28x28 uint8 images to the same input range used in training.
 TRANSFORM = transforms.Compose([
     transforms.ToPILImage(),
     transforms.Grayscale(num_output_channels=1),
     transforms.Resize((28, 28)),
     transforms.ToTensor(),
-    transforms.Normalize((0.5,), (0.5,))
+    transforms.Normalize((0.5,), (0.5,)),
 ])
 
 
-# =====================================================
+# ============================================================
 # 2. LOAD TRAINED MODEL
-# =====================================================
+# ============================================================
 
 def load_model(model_name, checkpoint_path, device=None):
     """
-    Load an existing trained CNN or ResNet18 checkpoint.
-    No training or weight modification happens here.
+    Load an existing trained model.
+    This function does not train or modify model weights.
     """
 
     if device is None:
@@ -46,12 +45,15 @@ def load_model(model_name, checkpoint_path, device=None):
         )
 
     if model_name == "cnn":
+
         model = CustomCNN()
 
     elif model_name == "resnet18":
+
         model = build_resnet18(pretrained=False)
 
     else:
+
         raise ValueError(
             f"Unsupported model name: {model_name}"
         )
@@ -62,10 +64,16 @@ def load_model(model_name, checkpoint_path, device=None):
         weights_only=False
     )
 
-    state_dict = checkpoint.get(
-        "state_dict",
-        checkpoint.get("model_state_dict", checkpoint)
-    )
+    if isinstance(checkpoint, dict):
+
+        state_dict = checkpoint.get(
+            "state_dict",
+            checkpoint.get("model_state_dict", checkpoint)
+        )
+
+    else:
+
+        state_dict = checkpoint
 
     model.load_state_dict(state_dict)
 
@@ -78,53 +86,47 @@ def load_model(model_name, checkpoint_path, device=None):
     return model, device
 
 
-# =====================================================
-# 3. IMAGE PREPARATION
-# =====================================================
+# ============================================================
+# 3. PREPARE IMAGE FOR CNN
+# ============================================================
 
 def prepare_for_model(digit_img):
     """
-    Prepare one normalized digit for CNN prediction.
+    Validate the normalized digit crop and match training polarity.
 
     Expected:
-        28x28 uint8
-        White digit on black background.
+        28x28 grayscale uint8 image.
     """
 
-    img = np.asarray(digit_img)
+    image = np.asarray(digit_img)
 
-    if img.ndim != 2:
+    if image.ndim != 2 or image.shape != (28, 28):
+
         raise ValueError(
-            "Digit image must be a 2D grayscale image."
+            f"Expected a 28x28 grayscale image, received {image.shape}."
         )
 
-    if img.shape != (28, 28):
-        raise ValueError(
-            f"Expected 28x28 image, received {img.shape}"
-        )
-
-    img = np.clip(
-        img,
+    image = np.clip(
+        image,
         0,
         255
     ).astype(np.uint8)
 
-    # Invert only if the trained model expects black digits
-    # on a white background.
     if not MODEL_EXPECTS_WHITE_ON_BLACK:
-        img = 255 - img
 
-    return img
+        image = 255 - image
+
+    return image
 
 
-# =====================================================
+# ============================================================
 # 4. PREDICT ONE DIGIT
-# =====================================================
+# ============================================================
 
 @torch.inference_mode()
 def predict_array(image_array, model, device):
     """
-    Predict one individual 28x28 digit.
+    Predict one already-segmented 28x28 digit.
 
     Returns:
         label
@@ -132,30 +134,12 @@ def predict_array(image_array, model, device):
         class probabilities
     """
 
-    image_array = np.asarray(image_array)
+    image = prepare_for_model(image_array)
 
-    if image_array.ndim != 2:
-        raise ValueError(
-            "Model input must be a grayscale image."
-        )
+    tensor = TRANSFORM(
+        image
+    ).unsqueeze(0).to(device)
 
-    if image_array.shape != (28, 28):
-        raise ValueError(
-            f"Expected 28x28 image, received {image_array.shape}"
-        )
-
-    image_array = np.clip(
-        image_array,
-        0,
-        255
-    ).astype(np.uint8)
-
-    # Apply the same normalization used during training.
-    tensor = TRANSFORM(image_array)
-
-    tensor = tensor.unsqueeze(0).to(device)
-
-    # CNN forward pass
     logits = model(tensor)
 
     probabilities = torch.softmax(
@@ -168,23 +152,23 @@ def predict_array(image_array, model, device):
     return (
         int(label.item()),
         float(confidence.item()),
-        probabilities.cpu().tolist()
+        probabilities.detach().cpu().tolist()
     )
 
 
-# =====================================================
-# 5. RGB / BGR CONVERSION
-# =====================================================
+# ============================================================
+# 5. PREPARE INPUT COLOR FORMAT
+# ============================================================
 
 def prepare_input_image(image, is_rgb=False):
     """
-    Convert incoming image to BGR when necessary.
+    Convert RGB/RGBA input to BGR/BGRA.
 
     is_rgb=True:
-        Input is RGB or RGBA.
+        Input comes from PIL or another RGB source.
 
     is_rgb=False:
-        Input is BGR, BGRA or grayscale.
+        Input is already BGR/BGRA, or grayscale.
     """
 
     if image is None:
@@ -195,16 +179,16 @@ def prepare_input_image(image, is_rgb=False):
     if image.size == 0:
         raise ValueError("Input image is empty.")
 
-    if is_rgb:
+    if is_rgb and image.ndim == 3:
 
-        if image.ndim == 3 and image.shape[2] == 3:
+        if image.shape[2] == 3:
 
             image = cv2.cvtColor(
                 image,
                 cv2.COLOR_RGB2BGR
             )
 
-        elif image.ndim == 3 and image.shape[2] == 4:
+        elif image.shape[2] == 4:
 
             image = cv2.cvtColor(
                 image,
@@ -214,9 +198,9 @@ def prepare_input_image(image, is_rgb=False):
     return image
 
 
-# =====================================================
-# 6. PREDICT COMPLETE IMAGE
-# =====================================================
+# ============================================================
+# 6. COMPLETE IMAGE RECOGNITION
+# ============================================================
 
 def predict_digits(
     image,
@@ -224,78 +208,68 @@ def predict_digits(
     device,
     reading_order="ltr",
     is_rgb=False,
-    ink_mode="dark",
-    min_area=4
+    min_area=4,
 ):
     """
-    Complete recognition pipeline.
+    Complete image recognition pipeline.
 
     Steps:
         1. Prepare image color format.
-        2. Extract ink using selected ink mode.
-        3. Segment individual digits.
-        4. Normalize each digit to 28x28.
+        2. Automatically detect ink and background.
+        3. Segment individual digit candidates.
+        4. Normalize digits to 28x28.
         5. Predict using the existing CNN.
 
-    ink_mode:
-        "blue" = blue ballpoint pen.
-        "dark" = black ink or printed digits.
+    The automatic ink detection supports dark and colored writing.
 
     Returns:
-        text, results, digits, binary
+        text
+        results
+        digits
+        binary_mask
     """
 
     if reading_order not in ("ltr", "rtl"):
+
         raise ValueError(
             "reading_order must be 'ltr' or 'rtl'."
         )
 
-    if ink_mode not in ("blue", "dark"):
-        raise ValueError(
-            "ink_mode must be 'blue' or 'dark'."
-        )
-
-    # 1. Convert image to BGR if required.
     image_bgr = prepare_input_image(
         image,
         is_rgb=is_rgb
     )
 
-    # 2. Segment the image.
+    # Automatic segmentation.
     digits, binary = segment_digits(
         image_bgr,
         reading_order=reading_order,
         min_area=min_area,
-        ink_mode=ink_mode
+        ink_mode="auto"
     )
 
     results = []
 
-    # 3. Recognize each detected digit.
-    for index, item in enumerate(digits):
-
-        digit_image = prepare_for_model(
-            item["image"]
-        )
+    # Predict each detected candidate.
+    for index, item in enumerate(digits, start=1):
 
         label, confidence, probabilities = predict_array(
-            digit_image,
+            item["image"],
             model,
             device
         )
 
         results.append({
-            "index": index + 1,
+            "index": index,
             "box": item["box"],
             "label": label,
             "confidence": confidence,
             "probabilities": probabilities
         })
 
-    # Keep the output as class indices (0-9).
     text = "".join(
-        str(result["label"])
-        for result in results
+        str(item["label"])
+        for item in results
     )
 
     print(
@@ -303,66 +277,72 @@ def predict_digits(
         f"Predicted: {text}"
     )
 
-    return text, results, digits, binary
+    return (
+        text,
+        results,
+        digits,
+        binary
+    )
 
 
-# =====================================================
-# 7. TESTING
-# =====================================================
+# ============================================================
+# 7. LOCAL TEST
+# ============================================================
 
 if __name__ == "__main__":
 
     MODEL_NAME = "cnn"
 
-    CHECKPOINT_PATH = "artifacts/cnn_augmented_best.pth"
+    CHECKPOINT_PATH = (
+        "artifacts/cnn_augmented_best.pth"
+    )
 
     IMAGE_PATH = "path/to/image.png"
 
-    # Choose:
-    # "blue" for blue ballpoint pen.
-    # "dark" for black ink or printed digits.
-    INK_MODE = "blue"
-
     READING_ORDER = "ltr"
 
-    # Load existing trained model.
+    # Load the existing trained model.
     model, device = load_model(
         MODEL_NAME,
         CHECKPOINT_PATH
     )
 
     # Read image as BGR.
-    image = cv2.imread(IMAGE_PATH)
+    image = cv2.imread(
+        IMAGE_PATH
+    )
 
     if image is None:
+
         raise FileNotFoundError(
-            f"Could not load image: {IMAGE_PATH}"
+            f"Could not read image: {IMAGE_PATH}"
         )
 
-    # Run complete recognition pipeline.
+    # Run the complete pipeline.
     text, results, digits, binary = predict_digits(
         image,
         model,
         device,
         reading_order=READING_ORDER,
-        is_rgb=False,
-        ink_mode=INK_MODE
+        is_rgb=False
     )
 
-    print("\nFinal Prediction:", text)
-    print("Detected Digits:", len(digits))
+    print("\nRecognized classes:", text)
+    print("Detected digits:", len(digits))
 
     for result in results:
 
         print(
-            f"Digit {result['index']} | "
-            f"Prediction: {result['label']} | "
-            f"Confidence: {result['confidence']:.2%} | "
-            f"Box: {result['box']}"
+            f"Digit {result['index']}: "
+            f"Class={result['label']} | "
+            f"Confidence={result['confidence']:.3f} | "
+            f"Box={result['box']}"
         )
 
-    # Display segmentation result.
-    cv2.imshow("Thresholded Image", binary)
+    cv2.imshow(
+        "Automatic Ink Mask",
+        binary
+    )
 
     cv2.waitKey(0)
     cv2.destroyAllWindows()
