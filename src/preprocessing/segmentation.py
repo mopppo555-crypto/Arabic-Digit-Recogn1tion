@@ -4,23 +4,45 @@ import numpy as np
 from .image_ops import normalize_digit
 
 
-def get_blue_ink_mask(image):
-    """
-    Extract blue ballpoint ink from a BGR image.
-    Excludes red ruled lines and low-saturation paper shadows.
-    """
-
+def _to_bgr(image):
+    """Convert any input (gray, BGR, BGRA) into a uint8 BGR image."""
     if image is None or image.size == 0:
         raise ValueError("Input image is empty.")
 
-    if image.ndim != 3 or image.shape[2] != 3:
-        raise ValueError("A 3-channel BGR image is required.")
+    if image.dtype != np.uint8:
+        image = np.clip(image, 0, 255).astype(np.uint8)
 
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+    if image.shape[2] == 4:
+        return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+
+    return image
+
+
+def remove_small_components(mask, min_area=4):
+    """Remove connected components smaller than min_area."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+
+    clean = np.zeros_like(mask)
+
+    for i in range(1, count):
+        if stats[i, cv2.CC_STAT_AREA] >= min_area:
+            clean[labels == i] = 255
+
+    return clean
+
+
+def get_blue_ink_mask(image_bgr):
+    """Extract blue pen ink. Excludes red ruled lines and gray paper."""
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
 
-    b = image[:, :, 0].astype(np.int16)
-    r = image[:, :, 2].astype(np.int16)
+    b = image_bgr[:, :, 0].astype(np.int16)
+    r = image_bgr[:, :, 2].astype(np.int16)
 
     blue_hue = (h >= 80) & (h <= 145)
     saturated = s >= 40
@@ -33,80 +55,39 @@ def get_blue_ink_mask(image):
     return remove_small_components(mask, min_area=4)
 
 
-def get_dark_ink_mask(image):
-    """
-    Extract black ink or printed digits from a BGR or grayscale image.
-    Uses Otsu thresholding on a lightly blurred grayscale image.
-    """
-
-    if image is None or image.size == 0:
-        raise ValueError("Input image is empty.")
-
-    if image.ndim == 3:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = image.copy()
-
+def get_dark_ink_mask(image_bgr):
+    """Extract black ink or printed digits using Otsu on grayscale."""
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
 
+    # الأرقام الغامقة تبقى بيضا، والخلفية سودا
     _, binary = cv2.threshold(
-        gray,
-        0,
-        255,
+        gray, 0, 255,
         cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
 
     return remove_small_components(binary, min_area=4)
 
 
-def remove_small_components(mask, min_area=4):
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        mask,
-        connectivity=8
-    )
-
-    clean = np.zeros_like(mask)
-
-    for i in range(1, count):
-        if stats[i, cv2.CC_STAT_AREA] >= min_area:
-            clean[labels == i] = 255
-
-    return clean
-
-
-def get_ink_mask(image, ink_mode="auto"):
+def get_ink_mask(image, ink_mode="dark"):
     """
-    Select the preprocessing method.
-
     ink_mode:
-        "blue"  -> blue pen on paper (the ruled notebook)
-        "dark"  -> black ink or printed digits
-        "auto"  -> choose by blue-ink ratio (fallback only)
+        "blue": قلم أزرق على كراسة
+        "dark": حبر أسود أو أرقام مطبوعة
     """
-
-    if image.ndim == 3 and image.shape[2] == 4:
-        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    image_bgr = _to_bgr(image)
 
     if ink_mode == "blue":
-        mask = get_blue_ink_mask(image)
-        print("[INPUT MODE] Blue pen")
-        return mask
+        mask = get_blue_ink_mask(image_bgr)
+    elif ink_mode == "dark":
+        mask = get_dark_ink_mask(image_bgr)
+    else:
+        raise ValueError("ink_mode must be 'blue' or 'dark'.")
 
-    if ink_mode == "dark":
-        mask = get_dark_ink_mask(image)
-        print("[INPUT MODE] Dark / printed")
-        return mask
+    print(f"[INPUT MODE] {ink_mode} | ink ratio: "
+          f"{np.count_nonzero(mask) / mask.size:.4f}")
 
-    # auto: fallback only
-    blue_mask = get_blue_ink_mask(image)
-    blue_ratio = np.count_nonzero(blue_mask) / blue_mask.size
-
-    if 0.0002 <= blue_ratio <= 0.08:
-        print("[INPUT MODE] Auto -> Blue pen")
-        return blue_mask
-
-    print("[INPUT MODE] Auto -> Dark / printed")
-    return get_dark_ink_mask(image)
+    return mask
 
 
 def merge_close_segments(segments, max_gap):
@@ -164,13 +145,14 @@ def is_valid_crop(crop):
     return True
 
 
-def segment_digits(image, reading_order="ltr", min_area=4, ink_mode="auto"):
+def segment_digits(image, reading_order="ltr", min_area=4, ink_mode="dark"):
     if image is None or image.size == 0:
         raise ValueError("Input image is empty.")
 
-    img_h, img_w = image.shape[:2]
+    image_bgr = _to_bgr(image)
+    img_h, img_w = image_bgr.shape[:2]
 
-    clean = get_ink_mask(image, ink_mode=ink_mode)
+    clean = get_ink_mask(image_bgr, ink_mode=ink_mode)
 
     coordinates = cv2.findNonZero(clean)
 
@@ -261,10 +243,7 @@ def segment_digits(image, reading_order="ltr", min_area=4, ink_mode="auto"):
 
 
 def draw_boxes(image, digits):
-    output = image.copy()
-
-    if output.ndim == 2:
-        output = cv2.cvtColor(output, cv2.COLOR_GRAY2BGR)
+    output = _to_bgr(image).copy()
 
     for i, item in enumerate(digits):
         x, y, w, h = item["box"]
