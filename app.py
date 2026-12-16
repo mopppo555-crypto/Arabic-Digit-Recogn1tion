@@ -1,7 +1,11 @@
 
 import streamlit as st
 import numpy as np
-import cv2
+try:
+    import cv2
+    print("OpenCV loaded successfully")
+except ImportError as e:
+    print("OpenCV loading failed:", e)
 import hashlib
 import json
 
