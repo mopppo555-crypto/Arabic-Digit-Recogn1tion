@@ -322,4 +322,61 @@ def draw_boxes(image, digits):
             1
         )
 
+def get_ink_mask_auto(image):
+    """
+    Automatically select the correct preprocessing method:
+    Blue pen -> Blue color mask.
+    Black ink / printed digits -> Grayscale + Otsu.
+    """
+
+    if image is None or image.size == 0:
+        raise ValueError("Input image is empty.")
+
+    # Handle grayscale images
+    if image.ndim == 2:
+        gray = image.copy()
+        blue_ratio = 0.0
+
+    else:
+        if image.shape[2] == 4:
+            image = cv2.cvtColor(
+                image,
+                cv2.COLOR_BGRA2BGR
+            )
+
+        # Try blue ink extraction
+        blue_mask = get_ink_mask(image)
+
+        blue_ratio = (
+            np.count_nonzero(blue_mask) / blue_mask.size
+        )
+
+        # Use blue mask only when the detected amount is plausible.
+        if 0.0002 <= blue_ratio <= 0.08:
+            print("[INPUT MODE] Blue pen")
+            return blue_mask
+
+        gray = cv2.cvtColor(
+            image,
+            cv2.COLOR_BGR2GRAY
+        )
+
+    # Fallback for black handwriting and printed digits
+    gray = cv2.GaussianBlur(
+        gray,
+        (3, 3),
+        0
+    )
+
+    _, binary = cv2.threshold(
+        gray,
+        0,
+        255,
+        cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+    )
+
+    print("[INPUT MODE] Black ink / Printed")
+
+    return binary
+
     return output
