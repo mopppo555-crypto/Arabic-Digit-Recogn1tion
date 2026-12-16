@@ -1,13 +1,14 @@
 
-import streamlit as st
-import numpy as np
-import cv2
 import hashlib
 import json
-
 from io import BytesIO
-from PIL import Image
 from pathlib import Path
+
+import cv2
+import numpy as np
+import streamlit as st
+
+from PIL import Image, ImageOps
 
 from src.preprocessing.segmentation import (
     segment_digits,
@@ -29,9 +30,9 @@ from memory_db import (
 )
 
 
-# ==========================================
+# ============================================================
 # 1. PAGE CONFIGURATION
-# ==========================================
+# ============================================================
 
 st.set_page_config(
     page_title="Arabic AI | Digit Recognition",
@@ -43,11 +44,47 @@ st.set_page_config(
 initialize_database()
 
 
-# ==========================================
-# 2. CUSTOM CSS
-# ==========================================
+# ============================================================
+# 2. MODEL CONFIGURATION
+# ============================================================
 
-st.markdown("""
+MODEL_OPTIONS = {
+    "Custom CNN": (
+        "cnn",
+        "artifacts/cnn_best.pth"
+    ),
+
+    "Augmented CNN": (
+        "cnn",
+        "artifacts/cnn_augmented_best.pth"
+    ),
+
+    "ResNet18": (
+        "resnet18",
+        "artifacts/resnet18_best.pth"
+    ),
+}
+
+
+@st.cache_resource(show_spinner=False)
+def get_cached_model(model_name, model_path):
+    """
+    Load the selected model once and reuse it
+    across Streamlit reruns.
+    """
+
+    return load_model(
+        model_name,
+        model_path
+    )
+
+
+# ============================================================
+# 3. CUSTOM CSS
+# ============================================================
+
+st.markdown(
+    """
 <style>
 
 @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap');
@@ -71,7 +108,11 @@ header[data-testid="stHeader"] {
 }
 
 section[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #10243E 0%, #1D4772 100%);
+    background: linear-gradient(
+        180deg,
+        #10243E 0%,
+        #1D4772 100%
+    );
 }
 
 section[data-testid="stSidebar"] * {
@@ -147,7 +188,11 @@ section[data-testid="stSidebar"] div[role="radiogroup"] label {
 }
 
 .result-box {
-    background: linear-gradient(135deg, #17365D, #2878C8);
+    background: linear-gradient(
+        135deg,
+        #17365D,
+        #2878C8
+    );
     padding: 28px;
     border-radius: 18px;
     text-align: center;
@@ -190,39 +235,22 @@ div[data-testid="stAlert"] {
 }
 
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True
+)
 
 
-# ==========================================
-# 3. MODEL CONFIGURATION
-# ==========================================
-
-model_options = {
-    "Custom CNN": (
-        "cnn",
-        "artifacts/cnn_best.pth"
-    ),
-
-    "Augmented CNN": (
-        "cnn",
-        "artifacts/cnn_augmented_best.pth"
-    ),
-
-    "ResNet18": (
-        "resnet18",
-        "artifacts/resnet18_best.pth"
-    )
-}
-
-
-# ==========================================
+# ============================================================
 # 4. SIDEBAR
-# ==========================================
+# ============================================================
 
 with st.sidebar:
 
     st.markdown("# 🔢 Arabic AI")
-    st.caption("Handwritten Digit Recognition")
+
+    st.caption(
+        "Handwritten Digit Recognition"
+    )
 
     st.divider()
 
@@ -233,7 +261,7 @@ with st.sidebar:
             "🔍  Recognition",
             "🧠  Memory Center",
             "📊  Model Evaluation",
-            "ℹ️  About Project"
+            "ℹ️  About Project",
         ],
         label_visibility="visible"
     )
@@ -244,14 +272,17 @@ with st.sidebar:
 
     model_choice = st.selectbox(
         "Recognition Model",
-        list(model_options.keys()),
+        list(MODEL_OPTIONS.keys()),
         index=1,
         key="selected_model"
     )
 
     direction = st.radio(
         "Reading Order",
-        ["Left to Right", "Right to Left"],
+        [
+            "Left to Right",
+            "Right to Left"
+        ],
         index=0,
         key="reading_direction"
     )
@@ -262,18 +293,26 @@ with st.sidebar:
     st.caption("Built with PyTorch & OpenCV")
 
 
-# ==========================================
-# 5. SELECTED MODEL
-# ==========================================
+# ============================================================
+# 5. SELECTED MODEL AND SETTINGS
+# ============================================================
 
-model_key, checkpoint_path = model_options[model_choice]
+model_key, checkpoint_path = MODEL_OPTIONS[
+    model_choice
+]
 
 checkpoint = Path(checkpoint_path)
 
+reading_order = (
+    "ltr"
+    if direction == "Left to Right"
+    else "rtl"
+)
 
-# ==========================================
+
+# ============================================================
 # 6. DASHBOARD PAGE
-# ==========================================
+# ============================================================
 
 if page == "🏠  Dashboard":
 
@@ -299,63 +338,88 @@ if page == "🏠  Dashboard":
     metrics = [
         ("🔢", "10", "Digit Classes"),
         ("🧠", "3", "Recognition Models"),
-        ("⚡", "28 × 28", "Input Image Size")
+        ("⚡", "28 × 28", "Input Image Size"),
     ]
 
     for col, metric in zip(
-        [col1, col2, col3],
+        (col1, col2, col3),
         metrics
     ):
 
         with col:
 
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-label">
-                    {metric[0]} {metric[2]}
+            st.markdown(
+                f"""
+                <div class="metric-card">
+                    <div class="metric-label">
+                        {metric[0]} {metric[2]}
+                    </div>
+                    <div class="metric-value">
+                        {metric[1]}
+                    </div>
                 </div>
-                <div class="metric-value">
-                    {metric[1]}
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """,
+                unsafe_allow_html=True
+            )
 
     st.markdown(
         '<div class="section-title">Recognition Pipeline</div>',
         unsafe_allow_html=True
     )
 
-    steps = st.columns(4)
+    pipeline_cols = st.columns(4)
 
     pipeline = [
-        ("01", "Image Upload", "Upload handwritten digits"),
-        ("02", "Preprocessing", "Extract ink and remove noise"),
-        ("03", "Segmentation", "Extract individual digits"),
-        ("04", "CNN Prediction", "Recognize Arabic digits")
+        (
+            "01",
+            "Image Upload",
+            "Upload handwritten digits"
+        ),
+        (
+            "02",
+            "Automatic Preprocessing",
+            "Detect ink and background"
+        ),
+        (
+            "03",
+            "Segmentation",
+            "Extract individual digits"
+        ),
+        (
+            "04",
+            "CNN Prediction",
+            "Recognize Arabic digits"
+        ),
     ]
 
-    for col, item in zip(steps, pipeline):
+    for col, item in zip(
+        pipeline_cols,
+        pipeline
+    ):
 
         with col:
 
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-label">{item[0]}</div>
-                <h4 style="color:#17365D">{item[1]}</h4>
-                <p style="color:#718096;font-size:13px">
-                    {item[2]}
-                </p>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(
+                f"""
+                <div class="metric-card">
+                    <div class="metric-label">{item[0]}</div>
+                    <h4 style="color:#17365D">{item[1]}</h4>
+                    <p style="color:#718096;font-size:13px">
+                        {item[2]}
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
 
     st.info(
         "Go to Recognition to upload an image and test the AI model."
     )
 
 
-# ==========================================
+# ============================================================
 # 7. RECOGNITION PAGE
-# ==========================================
+# ============================================================
 
 elif page == "🔍  Recognition":
 
@@ -366,52 +430,21 @@ elif page == "🔍  Recognition":
 
     st.markdown(
         '<div class="subtitle">'
-        'Upload an image containing handwritten Arabic-Indic digits.'
+        'Upload an image containing handwritten or printed digits. '
+        'Ink detection is automatic.'
         '</div>',
         unsafe_allow_html=True
-    )
-
-    # --------------------------------------
-    # INK TYPE SELECTION
-    # --------------------------------------
-
-    st.markdown(
-        '<div class="section-title">Image Settings</div>',
-        unsafe_allow_html=True
-    )
-
-    ink_choice = st.selectbox(
-        "Select Ink Type",
-        [
-            "Blue Pen",
-            "Black Ink / Printed"
-        ],
-        index=0,
-        key="ink_type"
-    )
-
-    # Convert UI selection to segmentation mode
-    ink_mode = (
-        "blue"
-        if ink_choice == "Blue Pen"
-        else "dark"
-    )
-
-    reading_order = (
-        "ltr"
-        if direction == "Left to Right"
-        else "rtl"
     )
 
     st.info(
         f"Model: {model_choice} | "
         f"Reading Order: {direction} | "
-        f"Ink Type: {ink_choice}"
+        "Ink Detection: Automatic"
     )
 
-    # --------------------------------------
-    # CHECK MODEL FILE
-    # --------------------------------------
+    # --------------------------------------------------------
+    # CHECK MODEL CHECKPOINT
+    # --------------------------------------------------------
 
     if not checkpoint.exists():
 
@@ -421,27 +454,41 @@ elif page == "🔍  Recognition":
 
         st.stop()
 
-    # --------------------------------------
+    # --------------------------------------------------------
     # IMAGE UPLOAD
-    # --------------------------------------
+    # --------------------------------------------------------
 
     uploaded = st.file_uploader(
-        "Upload your handwritten image",
-        type=["png", "jpg", "jpeg", "bmp"],
+        "Upload your image",
+        type=[
+            "png",
+            "jpg",
+            "jpeg",
+            "bmp",
+            "tif",
+            "tiff"
+        ],
         key="recognition_upload"
     )
 
-    if uploaded:
+    if uploaded is not None:
+
+        # ----------------------------------------------------
+        # READ IMAGE
+        # ----------------------------------------------------
 
         try:
 
-            pil_image = Image.open(
-                uploaded
+            pil_image = ImageOps.exif_transpose(
+                Image.open(uploaded)
             ).convert("RGB")
 
-            # Convert RGB to BGR for OpenCV
-            image = cv2.cvtColor(
-                np.array(pil_image),
+            image_rgb = np.asarray(
+                pil_image
+            )
+
+            image_bgr = cv2.cvtColor(
+                image_rgb,
                 cv2.COLOR_RGB2BGR
             )
 
@@ -453,19 +500,21 @@ elif page == "🔍  Recognition":
 
             st.stop()
 
-        # ----------------------------------
-        # SEGMENTATION
-        # ----------------------------------
+        # ----------------------------------------------------
+        # AUTOMATIC SEGMENTATION
+        # ----------------------------------------------------
 
         try:
 
-            with st.spinner("Processing image..."):
+            with st.spinner(
+                "Detecting ink and segmenting digits..."
+            ):
 
                 digits, binary = segment_digits(
-                    image,
+                    image_bgr,
                     reading_order=reading_order,
                     min_area=4,
-                    ink_mode=ink_mode
+                    ink_mode="auto"
                 )
 
         except Exception as error:
@@ -477,16 +526,18 @@ elif page == "🔍  Recognition":
             st.stop()
 
         annotated = draw_boxes(
-            image,
+            image_bgr,
             digits
         )
 
-        # ----------------------------------
+        # ----------------------------------------------------
         # DISPLAY IMAGE PROCESSING
-        # ----------------------------------
+        # ----------------------------------------------------
 
         st.markdown(
-            '<div class="section-title">Image Processing Results</div>',
+            '<div class="section-title">'
+            'Image Processing Results'
+            '</div>',
             unsafe_allow_html=True
         )
 
@@ -504,18 +555,20 @@ elif page == "🔍  Recognition":
 
             st.image(
                 binary,
-                caption=f"Thresholded Image - {ink_choice}",
+                caption="Automatic Ink Mask",
                 clamp=True,
                 use_container_width=True
             )
 
         with col3:
 
+            annotated_rgb = cv2.cvtColor(
+                annotated,
+                cv2.COLOR_BGR2RGB
+            )
+
             st.image(
-                cv2.cvtColor(
-                    annotated,
-                    cv2.COLOR_BGR2RGB
-                ),
+                annotated_rgb,
                 caption="Detected Digits",
                 use_container_width=True
             )
@@ -525,28 +578,30 @@ elif page == "🔍  Recognition":
             len(digits)
         )
 
-        # ----------------------------------
-        # HANDLE EMPTY RESULT
-        # ----------------------------------
+        # ----------------------------------------------------
+        # HANDLE EMPTY SEGMENTATION RESULT
+        # ----------------------------------------------------
 
         if not digits:
 
             st.error(
-                "No digits detected. "
-                "Check the selected ink type or upload a clearer image."
+                "No digits were detected. "
+                "Check the Automatic Ink Mask and upload a clearer image."
             )
 
             st.stop()
 
-        # ----------------------------------
+        # ----------------------------------------------------
         # LOAD MODEL
-        # ----------------------------------
+        # ----------------------------------------------------
 
         try:
 
-            with st.spinner("Loading recognition model..."):
+            with st.spinner(
+                "Loading recognition model..."
+            ):
 
-                model, device = load_model(
+                model, device = get_cached_model(
                     model_key,
                     str(checkpoint)
                 )
@@ -559,9 +614,9 @@ elif page == "🔍  Recognition":
 
             st.stop()
 
-        # ----------------------------------
+        # ----------------------------------------------------
         # PREDICT INDIVIDUAL DIGITS
-        # ----------------------------------
+        # ----------------------------------------------------
 
         results = []
         predictions = []
@@ -575,14 +630,12 @@ elif page == "🔍  Recognition":
 
         cols = st.columns(5)
 
-        for i, item in enumerate(digits):
-
-            digit_image = item["image"]
+        for index, item in enumerate(digits):
 
             try:
 
                 label, confidence, probabilities = predict_array(
-                    digit_image,
+                    item["image"],
                     model,
                     device
                 )
@@ -590,25 +643,26 @@ elif page == "🔍  Recognition":
             except Exception as error:
 
                 st.error(
-                    f"Prediction failed for digit {i + 1}: {error}"
+                    f"Prediction failed for digit {index + 1}: {error}"
                 )
 
                 continue
 
             predicted_digit = display_digit(label)
 
+            prediction = {
+                "digit": predicted_digit,
+                "confidence": confidence,
+            }
+
+            predictions.append(prediction)
             results.append(predicted_digit)
 
-            predictions.append({
-                "digit": predicted_digit,
-                "confidence": confidence
-            })
-
-            with cols[i % 5]:
+            with cols[index % 5]:
 
                 st.image(
-                    digit_image,
-                    caption=f"Digit {i + 1}",
+                    item["image"],
+                    caption=f"Digit {index + 1}",
                     clamp=True,
                     use_container_width=True
                 )
@@ -618,16 +672,19 @@ elif page == "🔍  Recognition":
                 )
 
                 st.progress(
-                    max(0.0, min(1.0, confidence))
+                    max(
+                        0.0,
+                        min(1.0, confidence)
+                    )
                 )
 
                 st.caption(
                     f"Confidence: {confidence:.2%}"
                 )
 
-        # ----------------------------------
-        # FINAL RESULT
-        # ----------------------------------
+        # ----------------------------------------------------
+        # FINAL RECOGNITION RESULT
+        # ----------------------------------------------------
 
         if not results:
 
@@ -646,24 +703,29 @@ elif page == "🔍  Recognition":
             unsafe_allow_html=True
         )
 
-        st.markdown(f"""
-        <div class="result-box">
-            <div style="font-size:17px">
-                Recognized Sequence
+        st.markdown(
+            f"""
+            <div class="result-box">
+                <div style="font-size:17px">
+                    Recognized Sequence
+                </div>
+                <div class="result-number">
+                    {final_result}
+                </div>
+                <div>
+                    Detected Digits: {len(digits)}
+                </div>
             </div>
-            <div class="result-number">
-                {final_result}
-            </div>
-            <div>Detected Digits: {len(digits)}</div>
-        </div>
-        """, unsafe_allow_html=True)
+            """,
+            unsafe_allow_html=True
+        )
 
         st.caption(
             f"Selected Model: {model_choice}"
         )
 
         st.caption(
-            f"Selected Ink Type: {ink_choice}"
+            "Ink Detection: Automatic (dark and colored ink)"
         )
 
         st.caption(
@@ -674,23 +736,25 @@ elif page == "🔍  Recognition":
             f"Processing Device: {device}"
         )
 
-        # ----------------------------------
+        # ----------------------------------------------------
         # RECOGNITION DETAILS
-        # ----------------------------------
+        # ----------------------------------------------------
 
         with st.expander("View Recognition Details"):
 
-            for i, result in enumerate(predictions):
+            for index, result in enumerate(
+                predictions,
+                start=1
+            ):
 
                 st.write(
-                    f"Digit {i + 1}: "
-                    f"{result['digit']} | "
+                    f"Digit {index}: {result['digit']} | "
                     f"Confidence: {result['confidence']:.2%}"
                 )
 
-        # ----------------------------------
+        # ----------------------------------------------------
         # SAVE PREDICTION
-        # ----------------------------------
+        # ----------------------------------------------------
 
         image_bytes = uploaded.getvalue()
 
@@ -698,35 +762,42 @@ elif page == "🔍  Recognition":
             image_bytes
             + model_choice.encode("utf-8")
             + direction.encode("utf-8")
-            + ink_mode.encode("utf-8")
+            + b"automatic-ink-v1"
         ).hexdigest()
 
-        saved = save_prediction(
-            fingerprint=fingerprint,
-            image_bytes=image_bytes,
-            result=final_result,
-            predictions=predictions,
-            model=model_choice,
-            direction=direction
-        )
+        try:
 
-        if saved:
-
-            st.success(
-                "✅ Prediction saved successfully in Memory Center!"
+            saved = save_prediction(
+                fingerprint=fingerprint,
+                image_bytes=image_bytes,
+                result=final_result,
+                predictions=predictions,
+                model=model_choice,
+                direction=direction
             )
 
-        else:
+            if saved:
 
-            st.info(
-                "This image, model, reading order, "
-                "and ink type are already saved."
+                st.success(
+                    "✅ Prediction saved successfully in Memory Center!"
+                )
+
+            else:
+
+                st.info(
+                    "This image, model, and reading order are already saved."
+                )
+
+        except Exception as error:
+
+            st.warning(
+                f"Prediction was completed, but saving failed: {error}"
             )
 
 
-# ==========================================
+# ============================================================
 # 8. MEMORY CENTER PAGE
-# ==========================================
+# ============================================================
 
 elif page == "🧠  Memory Center":
 
@@ -796,13 +867,17 @@ elif page == "🧠  Memory Center":
                         record["predictions"]
                     )
 
-                    with st.expander("View Prediction Details"):
+                    with st.expander(
+                        "View Prediction Details"
+                    ):
 
-                        for i, item in enumerate(details):
+                        for index, item in enumerate(
+                            details,
+                            start=1
+                        ):
 
                             st.write(
-                                f"Digit {i + 1}: "
-                                f"{item['digit']} | "
+                                f"Digit {index}: {item['digit']} | "
                                 f"Confidence: {item['confidence']:.2%}"
                             )
 
@@ -811,14 +886,16 @@ elif page == "🧠  Memory Center":
                         key=f"delete_record_{record['id']}"
                     ):
 
-                        delete_prediction(record["id"])
+                        delete_prediction(
+                            record["id"]
+                        )
 
                         st.rerun()
 
 
-# ==========================================
+# ============================================================
 # 9. MODEL EVALUATION PAGE
-# ==========================================
+# ============================================================
 
 elif page == "📊  Model Evaluation":
 
@@ -829,13 +906,15 @@ elif page == "📊  Model Evaluation":
 
     st.markdown(
         '<div class="subtitle">'
-        'Evaluation results on the held-out test dataset.'
+        'Recorded evaluation results on the held-out test dataset.'
         '</div>',
         unsafe_allow_html=True
     )
 
     st.markdown(
-        '<div class="section-title">Augmented CNN Performance</div>',
+        '<div class="section-title">'
+        'Augmented CNN Performance'
+        '</div>',
         unsafe_allow_html=True
     )
 
@@ -843,24 +922,32 @@ elif page == "📊  Model Evaluation":
         ("99.37%", "Accuracy"),
         ("99.37%", "Precision"),
         ("99.37%", "Recall"),
-        ("99.37%", "F1-Score")
+        ("99.37%", "F1-Score"),
     ]
 
     cols = st.columns(4)
 
-    for col, item in zip(cols, metric_data):
+    for col, item in zip(
+        cols,
+        metric_data
+    ):
 
         with col:
 
-            st.markdown(f"""
-            <div class="metric-card">
-                <div class="metric-label">{item[1]}</div>
-                <div class="metric-value">{item[0]}</div>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(
+                f"""
+                <div class="metric-card">
+                    <div class="metric-label">{item[1]}</div>
+                    <div class="metric-value">{item[0]}</div>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
 
     st.markdown(
-        '<div class="section-title">Testing Information</div>',
+        '<div class="section-title">'
+        'Testing Information'
+        '</div>',
         unsafe_allow_html=True
     )
 
@@ -868,46 +955,61 @@ elif page == "📊  Model Evaluation":
 
     with col1:
 
-        st.markdown("""
-        <div class="metric-card">
-            <div class="metric-label">🗂️ Test Samples</div>
-            <div class="metric-value">9,999</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(
+            """
+            <div class="metric-card">
+                <div class="metric-label">
+                    🗂️ Test Samples
+                </div>
+                <div class="metric-value">
+                    9,999
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
     with col2:
 
-        st.markdown("""
-        <div class="metric-card">
-            <div class="metric-label">⚡ Inference Time / Image</div>
-            <div class="metric-value">0.135 ms</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(
+            """
+            <div class="metric-card">
+                <div class="metric-label">
+                    ⚡ Inference Time / Image
+                </div>
+                <div class="metric-value">
+                    0.135 ms
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
     st.markdown(
-        '<div class="section-title">Model Comparison</div>',
+        '<div class="section-title">'
+        'Model Comparison'
+        '</div>',
         unsafe_allow_html=True
     )
 
-    comparison = {
-        "Custom CNN": 99.25,
-        "Augmented CNN": 99.37
-    }
-
     st.bar_chart(
-        comparison,
+        {
+            "Custom CNN": 99.25,
+            "Augmented CNN": 99.37
+        },
         y_label="Accuracy (%)"
     )
 
     st.caption(
-        "Evaluation values are based on the recorded test results. "
-        "ResNet18 comparison is omitted until its measured accuracy is available."
+        "These are previously recorded test results. "
+        "They measure the original test dataset, "
+        "not generalization to newly photographed notebook pages."
     )
 
 
-# ==========================================
+# ============================================================
 # 10. ABOUT PROJECT PAGE
-# ==========================================
+# ============================================================
 
 elif page == "ℹ️  About Project":
 
@@ -924,59 +1026,72 @@ elif page == "ℹ️  About Project":
     )
 
     st.markdown(
-        '<div class="section-title">Project Objective</div>',
+        '<div class="section-title">'
+        'Project Objective'
+        '</div>',
         unsafe_allow_html=True
     )
 
-    st.write("""
-    This project aims to build an intelligent system that can recognize
-    handwritten Arabic-Indic digits from uploaded images.
-
-    The system uses image preprocessing, digit segmentation,
-    and deep learning models to identify individual digits.
-    """)
+    st.write(
+        "This project recognizes handwritten Arabic-Indic digits "
+        "from uploaded images using automatic ink extraction, "
+        "image segmentation and deep-learning models."
+    )
 
     st.markdown(
-        '<div class="section-title">Technologies Used</div>',
+        '<div class="section-title">'
+        'Technologies Used'
+        '</div>',
         unsafe_allow_html=True
     )
 
     technologies = [
         ("Python", "Main programming language"),
         ("PyTorch", "Deep Learning framework"),
-        ("OpenCV", "Image processing and segmentation"),
+        ("OpenCV", "Automatic image processing and segmentation"),
         ("Streamlit", "Interactive web application"),
         ("NumPy", "Numerical computation"),
-        ("CNN", "Handwritten digit classification")
+        ("CNN", "Handwritten digit classification"),
     ]
 
     for tech, description in technologies:
 
-        st.markdown(f"""
-        <div class="metric-card"
-             style="margin-bottom:10px;min-height:80px">
-            <b style="color:#17365D">{tech}</b>
-            <p style="color:#718096;margin:4px 0">
-                {description}
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(
+            f"""
+            <div class="metric-card"
+                 style="margin-bottom:10px;min-height:80px">
+
+                <b style="color:#17365D">
+                    {tech}
+                </b>
+
+                <p style="color:#718096;margin:4px 0">
+                    {description}
+                </p>
+
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
     st.markdown(
-        '<div class="section-title">System Workflow</div>',
+        '<div class="section-title">'
+        'System Workflow'
+        '</div>',
         unsafe_allow_html=True
     )
 
-    st.write("""
-    1. Upload handwritten image.
-    2. Select the ink type (Blue or Black).
-    3. Extract the ink using the selected preprocessing method.
-    4. Detect and segment individual digits.
-    5. Normalize each digit to 28 × 28 pixels.
-    6. Predict digit classes using the selected CNN model.
-    7. Display recognized sequence and confidence scores.
-    8. Save recognition history in Memory Center.
-    """)
+    st.write(
+        "1. Upload an image.\n"
+        "2. Automatically estimate paper/background illumination.\n"
+        "3. Extract dark or colored ink.\n"
+        "4. Remove long straight page rules where detectable.\n"
+        "5. Segment a horizontal row into individual digit candidates.\n"
+        "6. Normalize each candidate to 28 × 28 pixels.\n"
+        "7. Predict digit classes using the selected CNN model.\n"
+        "8. Display the recognized sequence and confidence scores.\n"
+        "9. Save recognition history in Memory Center."
+    )
 
     st.success(
         "Arabic AI - Intelligent Handwritten Digit Recognition"
