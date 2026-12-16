@@ -10,17 +10,14 @@ from .image_ops import normalize_digit
 # =====================================================
 
 def to_bgr(image):
-    """
-    Convert an input image to uint8 BGR.
-    Supports grayscale, BGR and BGRA.
-    """
+    """Convert input image to uint8 BGR."""
 
     if image is None or image.size == 0:
         raise ValueError("Input image is empty.")
 
     if image.dtype != np.uint8:
-        if np.issubdtype(image.dtype, np.floating) and image.max() <= 1.0:
-            image = image * 255.0
+        if np.issubdtype(image.dtype, np.floating) and image.max() <= 1:
+            image = image * 255
 
         image = np.clip(image, 0, 255).astype(np.uint8)
 
@@ -33,29 +30,220 @@ def to_bgr(image):
     if image.shape[2] == 4:
         bgr = image[:, :, :3].astype(np.float32)
         alpha = image[:, :, 3:4].astype(np.float32) / 255.0
-
-        image = (
-            bgr * alpha + 255.0 * (1.0 - alpha)
+        return np.clip(
+            bgr * alpha + 255 * (1 - alpha), 0, 255
         ).astype(np.uint8)
 
-    elif image.shape[2] != 3:
-        raise ValueError("Unsupported number of image channels.")
+    if image.shape[2] != 3:
+        raise ValueError("Unsupported image channels.")
 
     return image.copy()
 
 
 # =====================================================
-# 2. NOISE REMOVAL
+# 2. THRESHOLD HELPER
 # =====================================================
 
-def remove_small_components(mask, min_area=4):
+def adaptive_otsu_mask(values, minimum_threshold):
     """
-    Remove very small isolated components.
-    Input and output are binary uint8 images (0 or 255).
+    Apply Otsu with a minimum threshold to avoid
+    classifying tiny background variations as ink.
     """
 
-    mask = np.where(mask > 0, 255, 0).astype(np.uint8)
+    values = np.clip(values, 0, 255).astype(np.uint8)
 
+    otsu_value, _ = cv2.threshold(
+        values,
+        0,
+        255,
+        cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+
+    threshold = max(
+        int(minimum_threshold),
+        int(otsu_value)
+    )
+
+    return np.where(
+        values > threshold,
+        255,
+        0
+    ).astype(np.uint8)
+
+
+# =====================================================
+# 3. AUTOMATIC INK AND BACKGROUND DETECTION
+# =====================================================
+
+def get_automatic_ink_mask(image):
+    """
+    Automatically extract dark or colored writing.
+
+    Handles:
+        - Blue pen
+        - Black pen
+        - Red or other colored ink
+        - Printed dark digits
+        - Uneven paper illumination
+
+    Assumption:
+        The paper/background is lighter than the writing.
+    """
+
+    image = to_bgr(image)
+
+    height, width = image.shape[:2]
+
+    # 1. Slight noise reduction
+    blurred = cv2.GaussianBlur(
+        image,
+        (3, 3),
+        0
+    )
+
+    # 2. Estimate smooth local background
+    sigma = max(
+        12.0,
+        min(50.0, min(height, width) * 0.02)
+    )
+
+    background = cv2.GaussianBlur(
+        blurred,
+        (0, 0),
+        sigmaX=sigma,
+        sigmaY=sigma
+    )
+
+    # 3. Compare original image with estimated background in Lab
+    lab = cv2.cvtColor(
+        blurred,
+        cv2.COLOR_BGR2LAB
+    ).astype(np.float32)
+
+    background_lab = cv2.cvtColor(
+        background,
+        cv2.COLOR_BGR2LAB
+    ).astype(np.float32)
+
+    color_distance = np.sqrt(
+        np.sum(
+            (lab - background_lab) ** 2,
+            axis=2
+        )
+    )
+
+    # 4. Detect dark writing relative to its local background
+    gray = cv2.cvtColor(
+        blurred,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    background_gray = cv2.cvtColor(
+        background,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    darkness = np.clip(
+        background_gray.astype(np.int16)
+        - gray.astype(np.int16),
+        0,
+        255
+    ).astype(np.uint8)
+
+    # 5. Detect colored or dark foreground
+    color_mask = adaptive_otsu_mask(
+        color_distance,
+        minimum_threshold=12
+    )
+
+    dark_mask = adaptive_otsu_mask(
+        darkness,
+        minimum_threshold=18
+    )
+
+    mask = cv2.bitwise_or(
+        color_mask,
+        dark_mask
+    )
+
+    # 6. Remove long horizontal ruled lines
+    horizontal_length = max(
+        35,
+        int(width * 0.18)
+    )
+
+    horizontal_length = min(
+        horizontal_length,
+        max(1, width - 1)
+    )
+
+    horizontal_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (horizontal_length, 1)
+    )
+
+    horizontal_lines = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        horizontal_kernel
+    )
+
+    mask = cv2.subtract(
+        mask,
+        horizontal_lines
+    )
+
+    # 7. Remove very long vertical borders only near image edges.
+    # Do not remove internal vertical strokes: they may be digit ١.
+    vertical_length = max(
+        40,
+        int(height * 0.55)
+    )
+
+    vertical_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (1, min(vertical_length, height))
+    )
+
+    vertical_lines = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        vertical_kernel
+    )
+
+    edge_width = max(
+        3,
+        int(width * 0.025)
+    )
+
+    edge_mask = np.zeros_like(mask)
+
+    edge_mask[:, :edge_width] = 255
+    edge_mask[:, width - edge_width:] = 255
+
+    edge_lines = cv2.bitwise_and(
+        vertical_lines,
+        edge_mask
+    )
+
+    mask = cv2.subtract(
+        mask,
+        edge_lines
+    )
+
+    # 8. Repair tiny gaps in strokes after line removal
+    repair_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (1, 3)
+    )
+
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_CLOSE,
+        repair_kernel
+    )
+
+    # 9. Remove tiny isolated components
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         mask,
         connectivity=8
@@ -67,165 +255,50 @@ def remove_small_components(mask, min_area=4):
 
         area = stats[i, cv2.CC_STAT_AREA]
 
-        if area >= min_area:
+        if area >= 4:
             clean[labels == i] = 255
+
+    # 10. Reject an implausibly large foreground mask
+    ink_ratio = np.count_nonzero(clean) / clean.size
+
+    print(
+        f"[AUTO DETECTION] Ink ratio: {ink_ratio:.5f}"
+    )
+
+    if ink_ratio > 0.35:
+        print(
+            "[WARNING] Foreground mask too large. "
+            "Check the image/background."
+        )
+
+        return np.zeros_like(clean)
 
     return clean
 
 
 # =====================================================
-# 3. BLUE PEN EXTRACTION
+# 4. INK MASK INTERFACE
 # =====================================================
 
-def get_blue_ink_mask(image_bgr):
+def get_ink_mask(image, ink_mode="auto"):
     """
-    Extract blue ballpoint ink.
-    Excludes red ruled lines and low-saturation paper shadows.
-    """
-
-    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
-
-    h, s, v = cv2.split(hsv)
-
-    b = image_bgr[:, :, 0].astype(np.int16)
-    r = image_bgr[:, :, 2].astype(np.int16)
-
-    # Blue hue range in OpenCV HSV
-    blue_hue = (
-        (h >= 80) &
-        (h <= 145)
-    )
-
-    # Exclude gray paper and weak color shadows
-    sufficient_saturation = s >= 40
-
-    # Exclude extremely dark noise
-    sufficient_brightness = v >= 20
-
-    # Blue channel should dominate red
-    blue_dominance = (b - r) >= 8
-
-    mask = (
-        blue_hue &
-        sufficient_saturation &
-        sufficient_brightness &
-        blue_dominance
-    )
-
-    mask = (mask.astype(np.uint8) * 255)
-
-    return remove_small_components(
-        mask,
-        min_area=4
-    )
-
-
-# =====================================================
-# 4. BLACK INK / PRINTED EXTRACTION
-# =====================================================
-
-def get_dark_ink_mask(image_bgr):
-    """
-    Extract black handwritten ink or printed digits.
-    Assumes dark foreground on a light background.
+    Automatic mode is the default.
+    The optional argument is retained for compatibility.
     """
 
-    gray = cv2.cvtColor(
-        image_bgr,
-        cv2.COLOR_BGR2GRAY
-    )
-
-    gray = cv2.GaussianBlur(
-        gray,
-        (3, 3),
-        0
-    )
-
-    _, binary = cv2.threshold(
-        gray,
-        0,
-        255,
-        cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-    )
-
-    foreground_ratio = (
-        np.count_nonzero(binary) / binary.size
-    )
-
-    # Correct accidental background inversion
-    if foreground_ratio > 0.50:
-        binary = cv2.bitwise_not(binary)
-
-    # Adaptive fallback for uneven lighting
-    if np.count_nonzero(binary) == 0 and (
-        int(gray.max()) - int(gray.min()) > 20
-    ):
-
-        block_size = min(
-            101,
-            max(31, (min(gray.shape) // 15) | 1)
-        )
-
-        binary = cv2.adaptiveThreshold(
-            gray,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV,
-            block_size,
-            10
-        )
-
-    return remove_small_components(
-        binary,
-        min_area=4
-    )
-
-
-# =====================================================
-# 5. SELECT INPUT MODE
-# =====================================================
-
-def get_ink_mask(image, ink_mode="dark"):
-    """
-    ink_mode:
-        blue = blue ballpoint pen
-        dark = black ink or printed digits
-    """
-
-    image_bgr = to_bgr(image)
-
-    if ink_mode == "blue":
-
-        mask = get_blue_ink_mask(image_bgr)
-
-    elif ink_mode == "dark":
-
-        mask = get_dark_ink_mask(image_bgr)
-
-    else:
-
+    if ink_mode != "auto":
         raise ValueError(
-            "ink_mode must be 'blue' or 'dark'."
+            "This version supports automatic ink detection only."
         )
 
-    ratio = np.count_nonzero(mask) / mask.size
-
-    print(
-        f"[INPUT MODE] {ink_mode} | "
-        f"Ink ratio: {ratio:.4f}"
-    )
-
-    return mask
+    return get_automatic_ink_mask(image)
 
 
 # =====================================================
-# 6. MERGE HORIZONTAL GAPS
+# 5. MERGE SMALL HORIZONTAL GAPS
 # =====================================================
 
 def merge_close_segments(segments, max_gap):
-    """
-    Merge small horizontal gaps inside a handwritten digit.
-    """
 
     if not segments:
         return []
@@ -238,7 +311,6 @@ def merge_close_segments(segments, max_gap):
 
         if gap <= max_gap:
             merged[-1][1] = end
-
         else:
             merged.append([start, end])
 
@@ -246,13 +318,10 @@ def merge_close_segments(segments, max_gap):
 
 
 # =====================================================
-# 7. VERTICAL PROJECTION
+# 6. VERTICAL PROJECTION
 # =====================================================
 
 def get_vertical_segments(mask, digit_height):
-    """
-    Find candidate digits using vertical projection.
-    """
 
     projection = np.count_nonzero(
         mask,
@@ -261,35 +330,33 @@ def get_vertical_segments(mask, digit_height):
 
     threshold = max(
         1,
-        int(round(digit_height * 0.01))
+        int(round(digit_height * 0.008))
     )
 
-    active_columns = projection >= threshold
+    active = projection >= threshold
 
     segments = []
     start = None
 
-    for x in range(len(active_columns)):
+    for x in range(len(active)):
 
-        if active_columns[x] and start is None:
-
+        if active[x] and start is None:
             start = x
 
-        elif not active_columns[x] and start is not None:
-
+        elif not active[x] and start is not None:
             segments.append([start, x])
             start = None
 
     if start is not None:
         segments.append([
             start,
-            len(active_columns)
+            len(active)
         ])
 
-    # Merge only narrow gaps.
+    # Only merge very small gaps.
     max_gap = max(
-        2,
-        int(round(digit_height * 0.02))
+        1,
+        int(round(digit_height * 0.015))
     )
 
     return merge_close_segments(
@@ -299,14 +366,10 @@ def get_vertical_segments(mask, digit_height):
 
 
 # =====================================================
-# 8. CROP VALIDATION
+# 7. VALIDATE CROPS
 # =====================================================
 
 def is_valid_crop(crop):
-    """
-    Reject empty or nearly solid crops.
-    Do not reject thin digits only because their ink ratio is low.
-    """
 
     if crop is None or crop.size == 0:
         return False
@@ -325,25 +388,15 @@ def is_valid_crop(crop):
 
 
 # =====================================================
-# 9. MAIN SEGMENTATION FUNCTION
+# 8. MAIN SEGMENTATION FUNCTION
 # =====================================================
 
 def segment_digits(
     image,
     reading_order="ltr",
     min_area=4,
-    ink_mode="dark"
+    ink_mode="auto"
 ):
-    """
-    Segment one horizontal row of handwritten or printed digits.
-
-    Returns:
-        digits: list of dictionaries containing:
-            - box
-            - image (28x28 uint8)
-
-        clean: binary image containing extracted ink.
-    """
 
     if image is None or image.size == 0:
         raise ValueError("Input image is empty.")
@@ -352,35 +405,19 @@ def segment_digits(
 
     img_h, img_w = image_bgr.shape[:2]
 
-    # 1. Extract ink according to selected mode
+    # 1. Automatically detect ink and background
     clean = get_ink_mask(
         image_bgr,
         ink_mode=ink_mode
     )
 
-    # 2. Reject an almost completely filled mask
-    total_ink_ratio = (
-        np.count_nonzero(clean) / clean.size
-    )
-
-    if total_ink_ratio > 0.35:
-
-        print(
-            "[SEGMENTATION] Rejected: "
-            "foreground mask is too large."
-        )
-
-        return [], np.zeros_like(clean)
-
-    # 3. Find foreground area
     coordinates = cv2.findNonZero(clean)
 
     if coordinates is None:
-
-        print("[SEGMENTATION] No ink detected.")
-
+        print("[SEGMENTATION] No writing detected.")
         return [], clean
 
+    # 2. Find the area containing the writing
     bx, by, bw, bh = cv2.boundingRect(
         coordinates
     )
@@ -388,13 +425,12 @@ def segment_digits(
     if bh < 5 or bw < 2:
         return [], clean
 
-    # This implementation expects one horizontal text line.
     roi = clean[
         by:by + bh,
         bx:bx + bw
     ]
 
-    # 4. Vertical projection
+    # 3. Segment using vertical projection
     segments = get_vertical_segments(
         roi,
         bh
@@ -405,7 +441,7 @@ def segment_digits(
 
     boxes = []
 
-    # 5. Build bounding boxes
+    # 4. Extract bounding boxes
     for start, end in segments:
 
         region = roi[:, start:end]
@@ -420,14 +456,12 @@ def segment_digits(
         y0 = int(rows[0])
         y1 = int(rows[-1] + 1)
 
-        width = int(end - start)
-        height = int(y1 - y0)
+        width = end - start
+        height = y1 - y0
 
         crop = region[y0:y1, :]
 
-        ink_pixels = np.count_nonzero(crop)
-
-        if ink_pixels < min_area:
+        if np.count_nonzero(crop) < min_area:
             continue
 
         if width < 1 or height < 3:
@@ -443,19 +477,17 @@ def segment_digits(
     if not boxes:
         return [], clean
 
-    # 6. Sort by reading direction
+    # 5. Sort by reading direction
     boxes.sort(
         key=lambda box: box[0] + box[2] / 2,
         reverse=(reading_order == "rtl")
     )
 
-    # 7. Crop and normalize
+    # 6. Crop and normalize each digit
     digits = []
 
     for x, y, w, h in boxes:
 
-        # Crop the exact detected box.
-        # normalize_digit adds its own internal padding.
         crop = clean[
             y:y + h,
             x:x + w
@@ -481,20 +513,17 @@ def segment_digits(
         })
 
     print(
-        f"[SEGMENTATION] Detected: {len(digits)}"
+        f"[SEGMENTATION] Detected digits: {len(digits)}"
     )
 
     return digits, clean
 
 
 # =====================================================
-# 10. DRAW DETECTED BOXES
+# 9. DRAW BOUNDING BOXES
 # =====================================================
 
 def draw_boxes(image, digits):
-    """
-    Draw a bounding box around each detected digit.
-    """
 
     output = to_bgr(image)
 
