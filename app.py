@@ -1,11 +1,7 @@
 
 import streamlit as st
 import numpy as np
-try:
-    import cv2
-    print("OpenCV loaded successfully")
-except ImportError as e:
-    print("OpenCV loading failed:", e)
+import cv2
 import hashlib
 import json
 
@@ -13,8 +9,16 @@ from io import BytesIO
 from PIL import Image
 from pathlib import Path
 
-from src.preprocessing.segmentation import segment_digits, draw_boxes
-from src.inference import load_model, predict_array
+from src.preprocessing.segmentation import (
+    segment_digits,
+    draw_boxes
+)
+
+from src.inference import (
+    load_model,
+    predict_array
+)
+
 from src.data.labels import display_digit
 
 from memory_db import (
@@ -263,6 +267,7 @@ with st.sidebar:
 # ==========================================
 
 model_key, checkpoint_path = model_options[model_choice]
+
 checkpoint = Path(checkpoint_path)
 
 
@@ -297,7 +302,10 @@ if page == "🏠  Dashboard":
         ("⚡", "28 × 28", "Input Image Size")
     ]
 
-    for col, metric in zip([col1, col2, col3], metrics):
+    for col, metric in zip(
+        [col1, col2, col3],
+        metrics
+    ):
 
         with col:
 
@@ -321,7 +329,7 @@ if page == "🏠  Dashboard":
 
     pipeline = [
         ("01", "Image Upload", "Upload handwritten digits"),
-        ("02", "Preprocessing", "Clean and normalize image"),
+        ("02", "Preprocessing", "Extract ink and remove noise"),
         ("03", "Segmentation", "Extract individual digits"),
         ("04", "CNN Prediction", "Recognize Arabic digits")
     ]
@@ -363,41 +371,119 @@ elif page == "🔍  Recognition":
         unsafe_allow_html=True
     )
 
-    st.info(
-        f"Selected Model: {model_choice} | Reading Order: {direction}"
+    # --------------------------------------
+    # INK TYPE SELECTION
+    # --------------------------------------
+
+    st.markdown(
+        '<div class="section-title">Image Settings</div>',
+        unsafe_allow_html=True
     )
+
+    ink_choice = st.selectbox(
+        "Select Ink Type",
+        [
+            "Blue Pen",
+            "Black Ink / Printed"
+        ],
+        index=0,
+        key="ink_type"
+    )
+
+    # Convert UI selection to segmentation mode
+    ink_mode = (
+        "blue"
+        if ink_choice == "Blue Pen"
+        else "dark"
+    )
+
+    reading_order = (
+        "ltr"
+        if direction == "Left to Right"
+        else "rtl"
+    )
+
+    st.info(
+        f"Model: {model_choice} | "
+        f"Reading Order: {direction} | "
+        f"Ink Type: {ink_choice}"
+    )
+
+    # --------------------------------------
+    # CHECK MODEL FILE
+    # --------------------------------------
 
     if not checkpoint.exists():
 
-        st.error(f"Model checkpoint not found: {checkpoint}")
+        st.error(
+            f"Model checkpoint not found: {checkpoint}"
+        )
+
         st.stop()
+
+    # --------------------------------------
+    # IMAGE UPLOAD
+    # --------------------------------------
 
     uploaded = st.file_uploader(
         "Upload your handwritten image",
-        type=["png", "jpg", "jpeg", "bmp"]
+        type=["png", "jpg", "jpeg", "bmp"],
+        key="recognition_upload"
     )
 
     if uploaded:
 
-        pil_image = Image.open(uploaded).convert("RGB")
+        try:
 
-        image = cv2.cvtColor(
-            np.array(pil_image),
-            cv2.COLOR_RGB2BGR
-        )
+            pil_image = Image.open(
+                uploaded
+            ).convert("RGB")
 
-        reading_order = (
-            "ltr" if direction == "Left to Right" else "rtl"
-        )
-
-        with st.spinner("Processing image..."):
-
-            digits, binary = segment_digits(
-                image,
-                reading_order=reading_order
+            # Convert RGB to BGR for OpenCV
+            image = cv2.cvtColor(
+                np.array(pil_image),
+                cv2.COLOR_RGB2BGR
             )
 
-        annotated = draw_boxes(image, digits)
+        except Exception as error:
+
+            st.error(
+                f"Could not read uploaded image: {error}"
+            )
+
+            st.stop()
+
+        # ----------------------------------
+        # SEGMENTATION
+        # ----------------------------------
+
+        try:
+
+            with st.spinner("Processing image..."):
+
+                digits, binary = segment_digits(
+                    image,
+                    reading_order=reading_order,
+                    min_area=4,
+                    ink_mode=ink_mode
+                )
+
+        except Exception as error:
+
+            st.error(
+                f"Image processing failed: {error}"
+            )
+
+            st.stop()
+
+        annotated = draw_boxes(
+            image,
+            digits
+        )
+
+        # ----------------------------------
+        # DISPLAY IMAGE PROCESSING
+        # ----------------------------------
 
         st.markdown(
             '<div class="section-title">Image Processing Results</div>',
@@ -418,7 +504,7 @@ elif page == "🔍  Recognition":
 
             st.image(
                 binary,
-                caption="Thresholded Image",
+                caption=f"Thresholded Image - {ink_choice}",
                 clamp=True,
                 use_container_width=True
             )
@@ -434,13 +520,29 @@ elif page == "🔍  Recognition":
                 use_container_width=True
             )
 
+        st.metric(
+            "Detected Digits",
+            len(digits)
+        )
+
+        # ----------------------------------
+        # HANDLE EMPTY RESULT
+        # ----------------------------------
+
         if not digits:
 
             st.error(
-                "No digits detected. Please upload a clearer image."
+                "No digits detected. "
+                "Check the selected ink type or upload a clearer image."
             )
 
-        else:
+            st.stop()
+
+        # ----------------------------------
+        # LOAD MODEL
+        # ----------------------------------
+
+        try:
 
             with st.spinner("Loading recognition model..."):
 
@@ -449,21 +551,35 @@ elif page == "🔍  Recognition":
                     str(checkpoint)
                 )
 
-            results = []
-            predictions = []
+        except Exception as error:
 
-            st.markdown(
-                '<div class="section-title">'
-                'Individual Digit Predictions'
-                '</div>',
-                unsafe_allow_html=True
+            st.error(
+                f"Could not load model: {error}"
             )
 
-            cols = st.columns(5)
+            st.stop()
 
-            for i, item in enumerate(digits):
+        # ----------------------------------
+        # PREDICT INDIVIDUAL DIGITS
+        # ----------------------------------
 
-                digit_image = item["image"]
+        results = []
+        predictions = []
+
+        st.markdown(
+            '<div class="section-title">'
+            'Individual Digit Predictions'
+            '</div>',
+            unsafe_allow_html=True
+        )
+
+        cols = st.columns(5)
+
+        for i, item in enumerate(digits):
+
+            digit_image = item["image"]
+
+            try:
 
                 label, confidence, probabilities = predict_array(
                     digit_image,
@@ -471,100 +587,141 @@ elif page == "🔍  Recognition":
                     device
                 )
 
-                predicted_digit = display_digit(label)
+            except Exception as error:
 
-                results.append(predicted_digit)
+                st.error(
+                    f"Prediction failed for digit {i + 1}: {error}"
+                )
 
-                predictions.append({
-                    "digit": predicted_digit,
-                    "confidence": confidence
-                })
+                continue
 
-                with cols[i % 5]:
+            predicted_digit = display_digit(label)
 
-                    st.image(
-                        digit_image,
-                        caption=f"Digit {i + 1}",
-                        clamp=True,
-                        use_container_width=True
-                    )
+            results.append(predicted_digit)
 
-                    st.markdown(
-                        f"**Prediction: {predicted_digit}**"
-                    )
+            predictions.append({
+                "digit": predicted_digit,
+                "confidence": confidence
+            })
 
-                    st.progress(
-                        max(0.0, min(1.0, confidence))
-                    )
+            with cols[i % 5]:
 
-                    st.caption(
-                        f"Confidence: {confidence:.2%}"
-                    )
+                st.image(
+                    digit_image,
+                    caption=f"Digit {i + 1}",
+                    clamp=True,
+                    use_container_width=True
+                )
 
-            final_result = "".join(results)
+                st.markdown(
+                    f"**Prediction: {predicted_digit}**"
+                )
 
-            st.markdown(
-                '<div class="section-title">'
-                'Final Recognition Result'
-                '</div>',
-                unsafe_allow_html=True
+                st.progress(
+                    max(0.0, min(1.0, confidence))
+                )
+
+                st.caption(
+                    f"Confidence: {confidence:.2%}"
+                )
+
+        # ----------------------------------
+        # FINAL RESULT
+        # ----------------------------------
+
+        if not results:
+
+            st.error(
+                "The model could not produce any predictions."
             )
 
-            st.markdown(f"""
-            <div class="result-box">
-                <div style="font-size:17px">
-                    Recognized Sequence
-                </div>
-                <div class="result-number">
-                    {final_result}
-                </div>
-                <div>Detected Digits: {len(results)}</div>
+            st.stop()
+
+        final_result = "".join(results)
+
+        st.markdown(
+            '<div class="section-title">'
+            'Final Recognition Result'
+            '</div>',
+            unsafe_allow_html=True
+        )
+
+        st.markdown(f"""
+        <div class="result-box">
+            <div style="font-size:17px">
+                Recognized Sequence
             </div>
-            """, unsafe_allow_html=True)
+            <div class="result-number">
+                {final_result}
+            </div>
+            <div>Detected Digits: {len(digits)}</div>
+        </div>
+        """, unsafe_allow_html=True)
 
-            st.caption(f"Selected Model: {model_choice}")
-            st.caption(f"Processing Device: {device}")
+        st.caption(
+            f"Selected Model: {model_choice}"
+        )
 
-            with st.expander("View Recognition Details"):
+        st.caption(
+            f"Selected Ink Type: {ink_choice}"
+        )
 
-                for i, result in enumerate(predictions):
+        st.caption(
+            f"Reading Order: {direction}"
+        )
 
-                    st.write(
-                        f"Digit {i + 1}: "
-                        f"{result['digit']} | "
-                        f"Confidence: {result['confidence']:.2%}"
-                    )
+        st.caption(
+            f"Processing Device: {device}"
+        )
 
-            # Save prediction to Memory Center
+        # ----------------------------------
+        # RECOGNITION DETAILS
+        # ----------------------------------
 
-            image_bytes = uploaded.getvalue()
+        with st.expander("View Recognition Details"):
 
-            fingerprint = hashlib.sha256(
-                image_bytes
-                + model_choice.encode("utf-8")
-                + direction.encode("utf-8")
-            ).hexdigest()
+            for i, result in enumerate(predictions):
 
-            saved = save_prediction(
-                fingerprint=fingerprint,
-                image_bytes=image_bytes,
-                result=final_result,
-                predictions=predictions,
-                model=model_choice,
-                direction=direction
+                st.write(
+                    f"Digit {i + 1}: "
+                    f"{result['digit']} | "
+                    f"Confidence: {result['confidence']:.2%}"
+                )
+
+        # ----------------------------------
+        # SAVE PREDICTION
+        # ----------------------------------
+
+        image_bytes = uploaded.getvalue()
+
+        fingerprint = hashlib.sha256(
+            image_bytes
+            + model_choice.encode("utf-8")
+            + direction.encode("utf-8")
+            + ink_mode.encode("utf-8")
+        ).hexdigest()
+
+        saved = save_prediction(
+            fingerprint=fingerprint,
+            image_bytes=image_bytes,
+            result=final_result,
+            predictions=predictions,
+            model=model_choice,
+            direction=direction
+        )
+
+        if saved:
+
+            st.success(
+                "✅ Prediction saved successfully in Memory Center!"
             )
 
-            if saved:
+        else:
 
-                st.success(
-                    "✅ Prediction saved successfully in Memory Center!"
-                )
-
-            else:
-
-                st.info(
-                    "This image, model, and reading order are already saved."
-                )
+            st.info(
+                "This image, model, reading order, "
+                "and ink type are already saved."
+            )
 
 
 # ==========================================
@@ -590,7 +747,8 @@ elif page == "🧠  Memory Center":
     if not history:
 
         st.info(
-            "No saved predictions yet. Go to Recognition and upload an image."
+            "No saved predictions yet. "
+            "Go to Recognition and upload an image."
         )
 
     else:
@@ -622,7 +780,9 @@ elif page == "🧠  Memory Center":
                         f"### Result: {record['result']}"
                     )
 
-                    st.write(f"**Model:** {record['model']}")
+                    st.write(
+                        f"**Model:** {record['model']}"
+                    )
 
                     st.write(
                         f"**Reading Order:** {record['direction']}"
@@ -632,14 +792,17 @@ elif page == "🧠  Memory Center":
                         f"**Saved At:** {record['created_at']}"
                     )
 
-                    details = json.loads(record["predictions"])
+                    details = json.loads(
+                        record["predictions"]
+                    )
 
                     with st.expander("View Prediction Details"):
 
                         for i, item in enumerate(details):
 
                             st.write(
-                                f"Digit {i + 1}: {item['digit']} | "
+                                f"Digit {i + 1}: "
+                                f"{item['digit']} | "
                                 f"Confidence: {item['confidence']:.2%}"
                             )
 
@@ -649,6 +812,7 @@ elif page == "🧠  Memory Center":
                     ):
 
                         delete_prediction(record["id"])
+
                         st.rerun()
 
 
@@ -805,8 +969,8 @@ elif page == "ℹ️  About Project":
 
     st.write("""
     1. Upload handwritten image.
-    2. Convert image to grayscale.
-    3. Apply thresholding and preprocessing.
+    2. Select the ink type (Blue or Black).
+    3. Extract the ink using the selected preprocessing method.
     4. Detect and segment individual digits.
     5. Normalize each digit to 28 × 28 pixels.
     6. Predict digit classes using the selected CNN model.
