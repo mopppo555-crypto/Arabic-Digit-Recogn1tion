@@ -5,39 +5,77 @@ import numpy as np
 from .image_ops import normalize_digit
 
 
-def get_ink_image(image):
+def prepare_ink_image(image):
     """
-    تجهيز الصورة واستخراج الحبر.
-    التطبيق الحالي يرسل الصورة بنظام BGR.
-    القناة الحمراء مناسبة لإظهار الحبر الأزرق بلون داكن.
+    تجهيز الصورة وإزالة الخطوط الحمراء من الورقة.
+    الصورة الداخلة من app.py بنظام BGR.
     """
 
     if image is None or image.size == 0:
         raise ValueError("Input image is empty.")
 
     if image.ndim == 2:
-        ink = image.copy()
+        return image.copy()
 
-    elif image.ndim == 3:
-        if image.shape[2] == 4:
-            image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    if image.ndim == 3 and image.shape[2] == 4:
+        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
 
-        if image.shape[2] != 3:
-            raise ValueError("Unsupported image format.")
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("Unsupported image format.")
 
-        # التطبيق يحول صورة RGB إلى BGR قبل إرسالها هنا.
-        # لذلك نستخدم قناة الأحمر لإبراز القلم الأزرق.
-        ink = image[:, :, 2].copy()
+    # تحويل الصورة إلى Grayscale
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-    else:
-        raise ValueError("Unsupported image dimensions.")
+    # تحويل الصورة إلى HSV لاكتشاف اللون الأحمر
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    return ink.astype(np.uint8)
+    lower_red1 = np.array([0, 18, 40])
+    upper_red1 = np.array([12, 255, 255])
+
+    lower_red2 = np.array([168, 18, 40])
+    upper_red2 = np.array([180, 255, 255])
+
+    red1 = cv2.inRange(hsv, lower_red1, upper_red1)
+    red2 = cv2.inRange(hsv, lower_red2, upper_red2)
+
+    red_mask = cv2.bitwise_or(red1, red2)
+
+    # اكتشاف البكسلات التي يغلب عليها اللون الأحمر
+    b, g, r = cv2.split(image)
+
+    red_dominance = (
+        (r.astype(np.int16) -
+         np.maximum(g, b).astype(np.int16) > 8)
+        & (r > 60)
+    )
+
+    red_dominance = (
+        red_dominance.astype(np.uint8) * 255
+    )
+
+    red_mask = cv2.bitwise_or(
+        red_mask,
+        red_dominance
+    )
+
+    # توسيع بسيط للقناع لإزالة حواف الخطوط الحمراء
+    kernel = np.ones((3, 3), np.uint8)
+
+    red_mask = cv2.dilate(
+        red_mask,
+        kernel,
+        iterations=1
+    )
+
+    # تحويل الخطوط الحمراء إلى خلفية بيضاء
+    gray[red_mask > 0] = 255
+
+    return gray
 
 
-def remove_small_noise(binary, min_area=15):
+def remove_small_noise(binary, min_area=12):
     """
-    حذف المكونات الصغيرة جدًا مع الحفاظ على أجزاء الأرقام.
+    إزالة الأجزاء الصغيرة جدًا.
     """
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
@@ -50,177 +88,94 @@ def remove_small_noise(binary, min_area=15):
     for i in range(1, count):
 
         area = stats[i, cv2.CC_STAT_AREA]
-        width = stats[i, cv2.CC_STAT_WIDTH]
-        height = stats[i, cv2.CC_STAT_HEIGHT]
 
-        if area >= min_area and width >= 2 and height >= 3:
+        if area >= min_area:
             clean[labels == i] = 255
 
     return clean
 
 
-def get_column_segments(binary, content_height):
+def merge_close_segments(segments, max_gap):
     """
-    استخدام Vertical Projection لتحديد مجموعات الأرقام.
+    دمج أجزاء الرقم الواحد عندما تكون بينها فجوة صغيرة.
     """
+
+    if not segments:
+        return []
+
+    merged = [list(segments[0])]
+
+    for start, end in segments[1:]:
+
+        previous_end = merged[-1][1]
+
+        if start - previous_end <= max_gap:
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+
+    return merged
+
+
+def get_vertical_segments(binary):
+    """
+    استخراج الأرقام باستخدام Vertical Projection.
+    """
+
+    height, width = binary.shape
 
     # عدد نقاط الحبر في كل عمود
     projection = np.count_nonzero(binary, axis=0)
 
-    # عتبة مرتبطة بارتفاع الأرقام، وليست ارتفاع الصورة كلها
-    column_threshold = max(
-        1,
-        int(round(content_height * 0.008))
-    )
+    active_columns = projection > 0
 
-    active = projection >= column_threshold
+    segments = []
+    start = None
 
-    # استخراج المناطق المتصلة أفقيًا
-    indexes = np.flatnonzero(active)
+    for x in range(width):
 
-    if len(indexes) == 0:
-        return [], projection
-
-    runs = []
-
-    start = indexes[0]
-    previous = indexes[0]
-
-    for x in indexes[1:]:
-
-        if x - previous > 1:
-            runs.append([int(start), int(previous + 1)])
+        if active_columns[x] and start is None:
             start = x
 
-        previous = x
+        elif not active_columns[x] and start is not None:
+            segments.append([start, x])
+            start = None
 
-    runs.append([int(start), int(previous + 1)])
+    if start is not None:
+        segments.append([start, width])
 
     # دمج الفجوات الصغيرة داخل الرقم الواحد
-    max_gap = max(
-        2,
-        int(round(content_height * 0.035))
+    max_gap = max(2, int(height * 0.04))
+
+    segments = merge_close_segments(
+        segments,
+        max_gap
     )
 
-    merged = []
-
-    for start, end in runs:
-
-        if merged and start - merged[-1][1] <= max_gap:
-            merged[-1][1] = end
-
-        else:
-            merged.append([start, end])
-
-    return merged, projection
+    return segments
 
 
-def split_wide_segments(segments, projection):
-    """
-    محاولة فصل الأرقام المتلامسة عند وجود فجوة واضحة بينهما.
-    لا نقسم الرقم بالتساوي؛ نبحث عن Valley حقيقية في الإسقاط.
-    """
-
-    if len(segments) < 2:
-        return segments
-
-    widths = [end - start for start, end in segments]
-    median_width = float(np.median(widths))
-
-    if median_width <= 0:
-        return segments
-
-    # تنعيم الإسقاط لتقليل تأثير الاختلافات البسيطة
-    smooth = np.convolve(
-        projection.astype(np.float32),
-        np.ones(5, dtype=np.float32) / 5,
-        mode="same"
-    )
-
-    result = []
-
-    for start, end in segments:
-
-        current = [(start, end)]
-
-        # نكرر الفصل فقط لو العرض كبير ووجدنا Valley واضحة
-        changed = True
-
-        while changed:
-
-            changed = False
-            new_parts = []
-
-            for left, right in current:
-
-                width = right - left
-
-                if width < 1.75 * median_width:
-                    new_parts.append((left, right))
-                    continue
-
-                min_part_width = max(
-                    3,
-                    int(0.55 * median_width)
-                )
-
-                search_start = left + min_part_width
-                search_end = right - min_part_width
-
-                if search_end <= search_start:
-                    new_parts.append((left, right))
-                    continue
-
-                valley = search_start + int(
-                    np.argmin(smooth[search_start:search_end])
-                )
-
-                left_peak = np.max(smooth[left:valley])
-                right_peak = np.max(smooth[valley:right])
-
-                valley_value = smooth[valley]
-                reference_peak = min(left_peak, right_peak)
-
-                # لا نفصل إلا عند وجود انخفاض واضح جدًا
-                if (
-                    reference_peak > 0
-                    and valley_value <= 0.25 * reference_peak
-                ):
-                    new_parts.append((left, valley))
-                    new_parts.append((valley, right))
-                    changed = True
-
-                else:
-                    new_parts.append((left, right))
-
-            current = new_parts
-
-        result.extend(current)
-
-    return [[int(s), int(e)] for s, e in result]
-
-
-def segment_digits(image, reading_order="ltr", min_area=15):
+def segment_digits(image, reading_order="ltr", min_area=12):
 
     if image is None or image.size == 0:
         raise ValueError("Input image is empty.")
 
-    # 1. استخراج الحبر
-    ink = get_ink_image(image)
+    img_h, img_w = image.shape[:2]
 
-    img_h, img_w = ink.shape
+    # 1. تجهيز الحبر وإزالة الخطوط الحمراء
+    gray = prepare_ink_image(image)
 
-    # 2. تقليل الضوضاء وتنعيم الصورة
+    # 2. تقليل التشويش
     blurred = cv2.GaussianBlur(
-        ink,
+        gray,
         (3, 3),
         0
     )
 
     # 3. معالجة اختلاف الإضاءة
     sigma = max(
-        8.0,
-        min(img_h, img_w) * 0.015
+        10.0,
+        min(40.0, min(img_h, img_w) * 0.015)
     )
 
     background = cv2.GaussianBlur(
@@ -238,7 +193,7 @@ def segment_digits(image, reading_order="ltr", min_area=15):
         scale=255
     )
 
-    # 4. تحويل الصورة إلى Binary
+    # 4. Otsu Thresholding
     _, binary = cv2.threshold(
         normalized,
         0,
@@ -246,21 +201,42 @@ def segment_digits(image, reading_order="ltr", min_area=15):
         cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
 
-    # 5. حذف الأجزاء الصغيرة جدًا
+    # 5. استخدام Adaptive Threshold عند الحاجة
+    foreground_ratio = (
+        np.count_nonzero(binary) / binary.size
+    )
+
+    if foreground_ratio < 0.0002 or foreground_ratio > 0.30:
+
+        block_size = int(min(img_h, img_w) * 0.05)
+        block_size = max(31, min(101, block_size))
+
+        if block_size % 2 == 0:
+            block_size += 1
+
+        binary = cv2.adaptiveThreshold(
+            normalized,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            block_size,
+            8
+        )
+
+    # 6. إزالة التشويش
     clean = remove_small_noise(
         binary,
         min_area=min_area
     )
 
-    # 6. تحديد حدود منطقة الكتابة
-    coords = cv2.findNonZero(clean)
+    # 7. تحديد منطقة الكتابة
+    coordinates = cv2.findNonZero(clean)
 
-    if coords is None:
+    if coordinates is None:
         return [], clean
 
-    bx, by, bw, bh = cv2.boundingRect(coords)
+    bx, by, bw, bh = cv2.boundingRect(coordinates)
 
-    # قص منطقة الأرقام فقط
     roi = clean[
         by:by + bh,
         bx:bx + bw
@@ -269,24 +245,15 @@ def segment_digits(image, reading_order="ltr", min_area=15):
     if bh < 5 or bw < 2:
         return [], clean
 
-    # 7. استخراج الأجزاء باستخدام Vertical Projection
-    segments, projection = get_column_segments(
-        roi,
-        bh
-    )
+    # 8. تقسيم الأرقام باستخدام Vertical Projection
+    segments = get_vertical_segments(roi)
 
     if not segments:
         return [], clean
 
-    # 8. فصل الأرقام المتلامسة عند وجود مسافة واضحة
-    segments = split_wide_segments(
-        segments,
-        projection
-    )
-
-    # 9. استخراج Bounding Boxes
     boxes = []
 
+    # 9. استخراج Bounding Boxes
     for start, end in segments:
 
         region = roi[:, start:end]
@@ -304,22 +271,21 @@ def segment_digits(image, reading_order="ltr", min_area=15):
         x0 = int(start)
         x1 = int(end)
 
-        width = x1 - x0
-        height = y1 - y0
+        w = x1 - x0
+        h = y1 - y0
 
-        # استبعاد الأجزاء القصيرة جدًا مقارنة بارتفاع الكتابة
-        if height < 0.35 * bh:
+        # استبعاد الأجزاء الصغيرة جدًا
+        if h < max(5, int(0.30 * bh)):
             continue
 
-        if width < 2:
+        if w < 2:
             continue
 
-        # تحويل الإحداثيات إلى الصورة الأصلية
         boxes.append([
             bx + x0,
             by + y0,
-            width,
-            height
+            w,
+            h
         ])
 
     if not boxes:
@@ -327,7 +293,7 @@ def segment_digits(image, reading_order="ltr", min_area=15):
 
     # 10. ترتيب الأرقام حسب اتجاه القراءة
     boxes.sort(
-        key=lambda b: b[0] + b[2] / 2,
+        key=lambda box: box[0] + box[2] / 2,
         reverse=(reading_order == "rtl")
     )
 
@@ -352,7 +318,11 @@ def segment_digits(image, reading_order="ltr", min_area=15):
         if crop.size == 0:
             continue
 
-        normalized_digit = normalize_digit(crop)
+        normalized_digit = normalize_digit(
+            crop,
+            size=28,
+            padding=4
+        )
 
         digits.append({
             "box": (
@@ -368,9 +338,6 @@ def segment_digits(image, reading_order="ltr", min_area=15):
 
 
 def draw_boxes(image, digits):
-    """
-    رسم مستطيل حول كل رقم تم اكتشافه.
-    """
 
     output = image.copy()
 
